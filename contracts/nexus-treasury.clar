@@ -101,3 +101,106 @@
 (define-private (validate-proposal-id (proposal-id uint))
   (ok (asserts! (<= proposal-id (var-get proposal-count)) err-invalid-proposal-id))
 )
+
+;; Calculate user's voting power based on token balance
+(define-private (calculate-voting-power (voter principal))
+  (default-to u0 (map-get? balances voter))
+)
+
+;; Internal token transfer with balance validation
+(define-private (transfer-tokens
+    (sender principal)
+    (recipient principal)
+    (amount uint)
+  )
+  (let (
+      (sender-balance (default-to u0 (map-get? balances sender)))
+      (recipient-balance (default-to u0 (map-get? balances recipient)))
+    )
+    (asserts! (>= sender-balance amount) err-insufficient-balance)
+    (map-set balances sender (- sender-balance amount))
+    (map-set balances recipient (+ recipient-balance amount))
+    (ok true)
+  )
+)
+
+;; Mint new tokens and update total supply
+(define-private (mint-tokens
+    (account principal)
+    (amount uint)
+  )
+  (let ((current-balance (default-to u0 (map-get? balances account))))
+    (map-set balances account (+ current-balance amount))
+    (var-set total-supply (+ (var-get total-supply) amount))
+    (ok true)
+  )
+)
+
+;; Burn tokens and reduce total supply
+(define-private (burn-tokens
+    (account principal)
+    (amount uint)
+  )
+  (let ((current-balance (default-to u0 (map-get? balances account))))
+    (asserts! (>= current-balance amount) err-insufficient-balance)
+    (map-set balances account (- current-balance amount))
+    (var-set total-supply (- (var-get total-supply) amount))
+    (ok true)
+  )
+)
+
+;; PUBLIC INTERFACE FUNCTIONS
+
+;; Initialize the treasury system (owner-only)
+(define-public (initialize)
+  (begin
+    (asserts! (is-contract-owner) err-owner-only)
+    (asserts! (not (var-get initialized)) err-already-initialized)
+    (var-set initialized true)
+    (ok true)
+  )
+)
+
+;; Deposit STX tokens and receive voting tokens in return
+(define-public (deposit (amount uint))
+  (begin
+    (try! (check-initialized))
+    (asserts! (>= amount (var-get minimum-deposit)) err-below-minimum)
+    (asserts! (> amount u0) err-zero-amount)
+
+    ;; Transfer STX to contract treasury
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+
+    ;; Record deposit with time-lock
+    (map-set deposits tx-sender {
+      amount: amount,
+      lock-until: (+ stacks-block-height (var-get lock-period)),
+      last-reward-block: stacks-block-height,
+    })
+
+    ;; Issue voting tokens
+    (mint-tokens tx-sender amount)
+  )
+)
+
+;; Withdraw STX after lock period expires
+(define-public (withdraw (amount uint))
+  (begin
+    (try! (check-initialized))
+    (asserts! (> amount u0) err-zero-amount)
+
+    (let (
+        (deposit-info (unwrap! (map-get? deposits tx-sender) err-unauthorized))
+        (user-balance (unwrap! (get-balance tx-sender) err-unauthorized))
+      )
+      (asserts! (>= stacks-block-height (get lock-until deposit-info)) err-locked-period)
+      (asserts! (>= user-balance amount) err-insufficient-balance)
+
+      ;; Burn voting tokens first
+      (try! (burn-tokens tx-sender amount))
+
+      ;; Return STX to user
+      (as-contract (stx-transfer? amount (as-contract tx-sender) tx-sender))
+    )
+  )
+)
